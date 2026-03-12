@@ -1,0 +1,708 @@
+
+================================================================================
+  HR RECOGNITION INTELLIGENCE PLATFORM
+  Full-Stack Project Documentation
+================================================================================
+
+PROJECT OVERVIEW
+----------------
+This project transforms a raw HR employee recognition dataset into a fully
+interactive intelligence platform. It uses Large Language Models (LLMs) to
+automatically build a topic taxonomy from recognition messages, classify every
+award record against that taxonomy, and then surfaces ML-powered analytics,
+risk signals, and predictions through a modern web application.
+
+The pipeline was originally built around AWS Bedrock (Claude 3.7 Sonnet) and
+has been migrated to the OpenAI API (GPT-4o-mini) for cost efficiency.
+
+--------------------------------------------------------------------------------
+TECH STACK
+--------------------------------------------------------------------------------
+  Backend  : Python 3.9+, FastAPI, SQLAlchemy (async), SQLite, Uvicorn (port 9000)
+  Frontend : React 18, TypeScript, Vite (port 3000), TailwindCSS, Recharts
+  LLM      : OpenAI GPT-4o-mini via openai SDK (switchable to gpt-5-mini / gpt-5-nano)
+  ML       : scikit-learn, sentence-transformers (MiniLM), umap-learn
+  Original : AWS Bedrock — Claude 3.7 Sonnet (boto3)
+  Data     : Pandas, NumPy, JSON5
+  Testing  : Synthetic data generator (500 / 5k / 20k records + GPT-generated messages)
+
+The platform has grown across 6 phases:
+  Phase 1 — Pipeline Hub (taxonomy creation + annotation UI)
+  Phase 2 — Analytics Dashboard (KPIs, seasonality, drift, inequality)
+  Phase 3 — Predictions & Risk Signals (ML models, attrition, clusters)
+  Phase 4 — Manager Copilot + advanced features
+  Phase 5 — Five advanced intelligence features
+  Phase 6 — Enterprise features (ROI, Pulse Bot, Coaching, HRIS, Power BI)
+
+--------------------------------------------------------------------------------
+INPUT DATA SCHEMA
+--------------------------------------------------------------------------------
+CSV columns expected by the pipeline:
+  award_id, title, message, award_reason, award_date, value,
+  rec_id, rec_name, rec_job_title, rec_department_name, rec_business_unit_name,
+  nom_id, nom_name, nom_job_title, nom_department_name, nom_business_unit_name
+
+Key columns:
+  message          — free-text recognition message (used for all NLP)
+  award_date       — date of the award (used for trend/seasonality/risk analysis)
+  value            — monetary or point value of the award
+  category_name    — populated AFTER annotation (taxonomy category label)
+  subcategory_name — populated AFTER annotation (taxonomy subcategory label)
+
+--------------------------------------------------------------------------------
+================================================================================
+  PHASE 1 — PIPELINE HUB
+================================================================================
+
+PURPOSE
+-------
+Provides a web-based interface to run the original Python pipeline scripts
+(create_taxonomy.py and run_topic_annotation.py) without touching the command
+line. Manages file uploads, pipeline runs, live logs, and result downloads.
+
+WHAT THE PIPELINE DOES
+-----------------------
+The pipeline has two stages that must be run in order:
+
+  STAGE 2 — Taxonomy Creation (input: raw awards CSV)
+  ────────────────────────────────────────────────────
+  1. Loads the CSV and samples up to N records (default 10,000)
+  2. Deduplicates by message text, sorts by award value
+  3. Splits records into batches of 20
+  4. Sends Batch 1 to the LLM with a grounded-theory prompt:
+       "Create a high-level taxonomy of what employees are being recognised for.
+        Focus on areas of impact, not skills."
+     → LLM returns an initial taxonomy JSON
+  5. For every subsequent batch, sends the new records + existing taxonomy:
+       "Return ONLY new categories/subcategories not already in the taxonomy."
+     → New items are merged in
+  6. Every N batches (default: every 10), a compression step is triggered:
+       "Merge conceptually similar or overlapping categories."
+     → Taxonomy is deduplicated and tightened
+  7. Final output: compressed_taxonomy_with_ids.json
+       Hierarchical IDs are assigned: A, B, C… for categories;
+       A1, A2, B1, B2… for subcategories
+
+  Typical taxonomy structure:
+    {
+      "recognition_taxonomy": {
+        "Innovation & Problem Solving": {
+          "id": "A",
+          "description": "...",
+          "subcategories": [
+            { "id": "A1", "name": "Process Improvement" },
+            { "id": "A2", "name": "Creative Solutions" }
+          ]
+        },
+        ...
+      }
+    }
+
+  STAGE 3 — Annotation (input: raw awards CSV + taxonomy.json)
+  ─────────────────────────────────────────────────────────────
+  1. Loads the taxonomy and the raw CSV
+  2. Batches records in groups of 20
+  3. Sends each batch to the LLM with the full taxonomy:
+       "Tag each row with the most relevant taxonomy entry."
+  4. Uses ThreadPoolExecutor (configurable 1–10 workers) for concurrent batches
+  5. Each award record gets: category_id, category_name,
+       subcategory_id, subcategory_name, reasoning
+  6. Output: annotated_run_{id}.csv — the original CSV + 5 new columns
+
+  ⚠️  IMPORTANT: Taxonomy Creation takes RAW awards CSV as input.
+                 Annotation takes RAW awards CSV + taxonomy.json as input.
+                 Annotated CSV is the OUTPUT — not an input to either stage.
+
+BACKEND — /api/pipeline/*
+--------------------------
+  POST /upload                  — Upload a CSV file
+  GET  /uploads                 — List uploaded files
+  GET  /taxonomies              — List available taxonomy JSON files
+  POST /taxonomy/run            — Start a taxonomy creation background job
+  POST /annotation/run          — Start an annotation background job
+  GET  /runs                    — List all pipeline runs (history)
+  GET  /runs/{id}               — Get run detail + config
+  GET  /runs/{id}/log           — Get live log for a running job
+  POST /runs/{id}/cancel        — Cancel a running or pending job
+  GET  /runs/{id}/download      — Download the output file
+  GET  /settings                — Get current LLM model settings
+  PATCH /settings               — Switch LLM model (gpt-4o-mini / gpt-5-mini / gpt-5-nano)
+
+FRONTEND — /pipeline
+---------------------
+  • Drag-and-drop CSV upload with file list
+  • Taxonomy form: choose file, sample size, batch range, compress frequency
+  • Annotation form: choose file, taxonomy, sample size, temperature, workers
+  • Run history table: status badges (pending / running / done / failed / cancelled)
+  • Live log drawer: polls every 4 seconds while a run is active
+  • Cancel button: stops any running or pending job at the next batch boundary
+  • Download button: appears when run is done
+  • LLM Settings panel: toggle between models with cost-per-million display
+
+KEY FILES
+---------
+  backend/pipeline/core.py          — All LLM calls, taxonomy logic, annotation logic
+  backend/pipeline/runners.py       — Background thread runners, cancel flag registry
+  backend/app/routers/pipeline.py   — FastAPI endpoints
+  frontend/src/pages/PipelineHub.tsx
+  frontend/src/api/pipeline.ts
+
+CANCEL MECHANISM
+-----------------
+Each run registers a threading.Event keyed by run_id. The cancel endpoint sets
+the event. The runner checks it between every batch — it will not interrupt
+mid-batch (prevents partial/corrupt results). Status becomes "cancelled".
+
+LLM SWITCHING
+--------------
+Model is stored in the Settings object. PATCH /settings updates it in-memory
+and resets the OpenAI client so the next run uses the new model. No restart
+needed. Config is loaded from backend/.env on startup.
+
+COST REFERENCE (OpenAI, per 1M tokens)
+----------------------------------------
+  gpt-4o-mini  : $0.15 input / $0.60 output  ← default, recommended
+  gpt-5-mini   : ~$1.10 input / $4.40 output
+  gpt-5-nano   : ~$0.15 input / $0.60 output
+
+--------------------------------------------------------------------------------
+================================================================================
+  PHASE 2 — ANALYTICS DASHBOARD
+================================================================================
+
+PURPOSE
+-------
+Visualises the annotated HR data across four analytical lenses: overview KPIs,
+seasonality patterns, taxonomy drift over time, and recognition inequality.
+Powered entirely by the annotated CSV — no LLM calls required.
+
+BACKEND — /api/analytics/*
+---------------------------
+  GET /files                    — List annotated CSV files (output/ and tests/data/)
+  GET /summary?file=...         — KPI summary: total awards, employees, categories etc.
+  GET /categories?file=...      — Award count and % share per taxonomy category
+  GET /subcategories?file=...   — Breakdown per subcategory
+  GET /seasonality?file=...     — Monthly award counts (for line chart)
+  GET /trends?file=...          — Category share per quarter (for stacked area chart)
+  GET /drift?file=...           — How category distribution shifts between two halves of data
+  GET /inequality?file=...      — Gini coefficient + Lorenz curve data per BU
+
+FRONTEND — /dashboard (4 tabs)
+-------------------------------
+  TAB 1: Overview
+    • KPI cards: total awards, unique recipients, categories, avg award value
+    • Horizontal bar chart: category distribution
+    • Pie chart: top subcategories
+
+  TAB 2: Seasonality
+    • Line chart: award volume by month
+    • Identifies peak recognition periods (end of quarter, year-end etc.)
+
+  TAB 3: Taxonomy Drift
+    • Stacked area chart: how category proportions change quarter-by-quarter
+    • Reveals whether recognition focus is shifting over time
+
+  TAB 4: Inequality Index
+    • Gini coefficient per business unit (0 = perfectly equal, 1 = one person gets all)
+    • Lorenz curve: actual cumulative share vs perfect equality line
+    • Highlights which BUs have concentrated vs distributed recognition cultures
+
+KEY FILES
+---------
+  backend/app/routers/analytics.py
+  frontend/src/pages/Dashboard.tsx
+  frontend/src/api/analytics.ts
+
+GINI COEFFICIENT
+-----------------
+Measures how unequally recognition is distributed within a business unit.
+Calculated as: G = (2 * sum(i * x_i)) / (n * sum(x_i)) - (n+1)/n
+Where x_i are sorted award counts per employee.
+0 = everyone gets the same number of awards (perfect equality)
+1 = one employee receives all awards (maximum inequality)
+
+--------------------------------------------------------------------------------
+================================================================================
+  PHASE 3 — PREDICTIONS & RISK SIGNALS
+================================================================================
+
+PURPOSE
+-------
+Applies machine learning to the annotated data to generate four types of
+actionable intelligence: instant category prediction, attrition risk flagging,
+high performer identification, and semantic message clustering. All models are
+trained in-memory from the selected annotated CSV — no separate training step.
+
+BACKEND — /api/predictions/*
+-----------------------------
+  GET  /files                             — List annotated CSV files
+  POST /category-predict                  — Predict category for a text input
+  POST /category-predict/retrain?file=... — Force model retraining
+  GET  /attrition-risk?file=...           — List at-risk employees
+  GET  /high-performers?file=...          — Ranked high performer leaderboard
+  GET  /clusters?file=...                 — UMAP cluster coordinates for scatter plot
+
+FRONTEND — /predictions (4 tabs)
+---------------------------------
+
+  TAB 1: Category Predictor
+  ─────────────────────────
+  What: Given any free-text recognition message, predict its taxonomy category
+        without calling the LLM.
+  How:  TF-IDF vectoriser (max 5,000 features, unigrams + bigrams) +
+        Logistic Regression (C=5, max_iter=1000).
+        Trained on the message column of the selected annotated CSV.
+        Model is cached in-memory after first training; "Retrain" forces refresh.
+  Output: Top 3 predicted categories with confidence % and colour-coded bars.
+  Use case: Quality-check new messages before running a full annotation job.
+            Instant categorisation in a live HR system without LLM cost.
+
+  TAB 2: Attrition Risk
+  ─────────────────────
+  What: Flags employees whose recognition frequency has dropped significantly,
+        as a leading indicator of disengagement or flight risk.
+  How:  Splits award_date into two 90-day windows relative to the latest date
+        in the dataset:
+          Prior window  : [max_date - 180d, max_date - 90d)
+          Recent window : [max_date - 90d,  max_date]
+        Calculates drop % = (prior_count - recent_count) / prior_count × 100
+        Employees with drop ≥ 50% are flagged.
+  Output: Sortable table with employee name, department, BU, prior count,
+          recent count, drop %, and risk level:
+            Critical  — drop = 100% (zero recent awards)
+            High      — drop 75–99%
+            Moderate  — drop 50–74%
+  Note: Uses rec_name and rec_department_name for grouping.
+        Only employees with at least 1 award in the prior window are included
+        (prevents false positives for new employees).
+
+  TAB 3: High Performers
+  ──────────────────────
+  What: Ranks employees by a composite recognition score that rewards
+        consistency, breadth, and award value.
+  How:  Three metrics are each normalised to [0, 1] across all employees:
+          award_count        — total number of awards received
+          category_diversity — number of distinct taxonomy categories
+          avg_value          — average monetary/point value of awards
+        Composite score = 0.45 × norm(count) + 0.35 × norm(diversity) + 0.20 × norm(value)
+        Employees with broad, consistent, high-value recognition score highest.
+  Output: Leaderboard table (top 25) with 🥇🥈🥉 medals, department, BU,
+          award count, category diversity, top category, and score (0–100).
+  Use case: Identify candidates for promotion, mentorship, or retention focus.
+
+  TAB 4: Message Clusters
+  ───────────────────────
+  What: Visualises semantic similarity of all recognition messages as a 2D
+        scatter plot — revealing natural groupings independent of the taxonomy.
+  How:
+    PRIMARY method (requires sentence-transformers + umap-learn):
+      1. Encode up to 800 randomly sampled messages using
+         sentence-transformers all-MiniLM-L6-v2 (90MB model, downloaded once)
+      2. Project 384-dim embeddings to 2D using UMAP
+         (n_neighbors=15, min_dist=0.1, random_state=42)
+      3. Colour each point by its taxonomy category_name
+    FALLBACK method (if sentence-transformers not available):
+      1. TF-IDF vectorisation (max 300 features)
+      2. PCA to 2D
+      3. KMeans (k=8) for cluster labels
+  Output: Interactive scatter chart. Each dot = one recognition message.
+          Colour = taxonomy category. Hover = message preview.
+          Category legend doubles as a filter — click to isolate a cluster.
+  Caching: Cluster results are cached by (file_path + modification_time).
+           Re-cached automatically if the file changes.
+  Note: First run downloads the MiniLM model (~90MB) and may take 20–30s.
+        Subsequent runs use the cached model.
+
+KEY FILES
+---------
+  backend/app/routers/predictions.py
+  frontend/src/pages/Predictions.tsx
+  frontend/src/api/predictions.ts
+
+ML MODEL CACHE
+--------------
+  _model_cache   : dict mapping file_path → (LogisticRegression, LabelEncoder, TfidfVectorizer)
+  _cluster_cache : dict mapping file_hash → cluster point list
+  Both caches live in-memory and reset on server restart.
+  Use POST /category-predict/retrain?file=... to force model refresh without restart.
+
+================================================================================
+  PHASE 4 — MANAGER COPILOT & ADVANCED INTELLIGENCE FEATURES
+================================================================================
+
+PURPOSE
+-------
+Four advanced analytics modules that surface recognition network dynamics,
+fairness signals, taxonomy concept drift, and outcome correlations.
+
+MODULES
+-------
+
+  1. RECOGNITION NETWORK (Phase 4 — /network)
+  ─────────────────────────────────────────────
+  Builds a directed graph where every edge = "person A nominated person B".
+  Identifies connectors (high betweenness), silos (isolated clusters), and
+  reciprocal recognition pairs. Uses ForceAtlas2-style layout simulation.
+  Backend: /api/network/* | Frontend: NetworkGraph.tsx
+
+  2. FAIRNESS AUDIT (Phase 4 — /fairness)
+  ─────────────────────────────────────────
+  Measures recognition equity across demographic groups. Accepts annotated CSV
+  plus optional hr_employees.csv (for gender/ethnicity grouping). Computes
+  award rate, avg value, category diversity per group; flags statistically
+  significant gaps (chi-squared test). Groups: department, business unit, job
+  title, gender, ethnicity.
+  Backend: /api/fairness/* | Frontend: FairnessAudit.tsx
+
+  3. TAXONOMY DRIFT DETECTOR (Phase 4 — /drift)
+  ───────────────────────────────────────────────
+  Detects when the meaning of a category shifts over time using TF-IDF cosine
+  similarity between the first and second half of the date range. Categories
+  with similarity < 0.7 are flagged as drifted. Shows top-10 distinctive terms
+  per period for each drifted category.
+  Backend: /api/drift/* | Frontend: DriftDetector.tsx
+
+  4. OUTCOME CORRELATION ENGINE (Phase 4 — /outcomes)
+  ──────────────────────────────────────────────────────
+  Correlates recognition patterns (frequency, category diversity, gap days) with
+  employee outcomes (performance rating, promotion, attrition) derived from
+  outcomes.csv. Computes Pearson/Spearman correlations and displays a heatmap.
+  Backend: /api/outcomes/* | Frontend: OutcomeCorrelation.tsx
+
+KEY FILES
+---------
+  backend/app/routers/network.py
+  backend/app/routers/fairness.py
+  backend/app/routers/drift.py
+  backend/app/routers/outcomes.py
+  frontend/src/pages/NetworkGraph.tsx
+  frontend/src/pages/FairnessAudit.tsx
+  frontend/src/pages/DriftDetector.tsx
+  frontend/src/pages/OutcomeCorrelation.tsx
+
+================================================================================
+  PHASE 5 — MANAGER EFFECTIVENESS & LEADERBOARD
+================================================================================
+
+PURPOSE
+-------
+Ranks every manager on their recognition-giving behaviour using a composite
+score across four dimensions: frequency, message specificity, category
+diversity, and recency.
+
+BACKEND — /api/managers/*
+--------------------------
+  GET /files                         — List annotated CSV files
+  GET /leaderboard?file=...          — Ranked manager table + company averages
+  GET /coaching-timeline?file=...    — Per-manager monthly score timeseries
+
+SCORING DIMENSIONS
+------------------
+  score_frequency   — How often the manager nominates (normalised rank)
+  score_specificity — Average message specificity (ratio of unique words / tokens)
+  score_diversity   — Number of distinct taxonomy categories nominated
+  score_recency     — Days since last nomination (inverted and normalised)
+  composite_score   = 0.35×frequency + 0.30×specificity + 0.20×diversity + 0.15×recency
+
+COACHING TIMELINE
+-----------------
+  Groups data by month × manager. Per-month composite score is normalised
+  cross-manager (peer-relative). Computes delta_3m (last 3 months trend) and
+  classifies trend as: improving (+2 pts), declining (-2 pts), or stable.
+  Outputs best_month and worst_month for each manager.
+
+FRONTEND — /managers (2 tabs)
+------------------------------
+  TAB 1: Leaderboard
+    • Summary stat cards (total managers, avg score, blind spots, inactive)
+    • Stacked bar chart: top 15 managers by score breakdown
+    • Sortable table with ScoreRing component (SVG donut showing score)
+    • Click any manager → radar chart comparing to company average
+    • Blind spot detection: ≥70% of nominations in one category
+
+  TAB 2: Coaching Timeline
+    • Overview table: all managers with latest_score, delta_3m, trend arrow
+    • Click row → detailed line chart (composite score over time)
+    • Secondary dashed line: message specificity % over time
+    • Bar chart: awards given per month
+    • Trend badge: green Improving / red Declining / gray Stable
+
+KEY FILES
+---------
+  backend/app/routers/managers.py
+  frontend/src/pages/ManagerLeaderboard.tsx
+  frontend/src/api/managers.ts
+
+================================================================================
+  PHASE 6 — ENTERPRISE FEATURES
+================================================================================
+
+PURPOSE
+-------
+Five enterprise-grade features that make the platform production-ready for
+HR business partners, C-suite reporting, and system integration.
+
+  1. ROI CALCULATOR (/roi)
+  ─────────────────────────
+  Quantifies the financial return of the recognition programme.
+
+  At-risk definition: recognition_gap_days ≥ 90 OR awards_per_quarter < 0.5
+  Savings model: 31% attrition reduction (Gallup/SHRM benchmark)
+  Attrition cost input: configurable (default $15,000 per employee)
+  Avg salary input: configurable (default $85,000)
+  Programme budget input: configurable (default $50,000)
+
+  Outputs:
+    • 4 headline KPI cards: at-risk employees, projected attrition cost,
+      estimated savings, net ROI, payback months
+    • Bar chart: savings by department
+    • At-risk employee table (colour-coded severity: Critical / High / Moderate)
+    • What-if scenario table: 10/20/31/40/50% engagement closure rates
+    • Benchmark citations (Gallup, SHRM, Work Institute)
+
+  Backend: /api/roi/* | Frontend: RoiCalculator.tsx
+
+  2. PULSE BOT (/pulse)
+  ──────────────────────
+  Weekly recognition digest with Slack integration.
+
+  Computes (relative to last 7 days from latest data date):
+    • Award volume delta vs prior week
+    • Top recognition category this week
+    • Recognition droughts: employees with gap ≥ 60 days
+    • Inactive managers: no nominations in ≥ 60 days
+    • Prioritised alert feed: Critical / Warning / Info
+
+  Slack output: Real Slack Block Kit JSON (POST to any Incoming Webhook URL).
+  Frontend renders a pixel-accurate Slack message preview (purple #4A154B header,
+  bot avatar, traffic-light severity dots).
+
+  5 tabs: Slack Preview | Alerts | Droughts | Inactive Managers | JSON Payload
+  "Copy Slack Payload" button on both Slack Preview and JSON tabs.
+
+  Backend: /api/pulse/* | Frontend: PulseBot.tsx
+
+  3. MANAGER COACHING SCORE OVER TIME (/managers → Coaching Timeline tab)
+  ─────────────────────────────────────────────────────────────────────────
+  See Phase 5 Coaching Timeline section above. This is a tab on the existing
+  Manager Leaderboard page, not a separate route.
+
+  4. HRIS CONNECTOR HUB (/integrations)
+  ───────────────────────────────────────
+  Frontend-only mockup of enterprise HR system integrations.
+
+  Connectors shown:
+    • Workday (HRIS) — Connected
+    • BambooHR (HRIS) — Connected
+    • ADP Workforce Now (Payroll/HRIS) — Not Connected
+    • Slack (Messaging) — Connected
+    • Microsoft Teams (Messaging) — Not Connected
+    • SAP SuccessFactors (HRIS) — Not Connected
+
+  Each card shows: status badge, last sync timestamp, expandable field mapping
+  table (source column → internal column), Connect/Configure button.
+  Note: This is a UI demonstration — no live API calls are made.
+
+  Frontend: HrisConnector.tsx (no backend router required)
+
+  5. POWER BI EXPORT (/export)
+  ─────────────────────────────
+  Downloads a ready-to-import ZIP package for Microsoft Power BI.
+
+  ZIP contents:
+    • awards_annotated.csv (if selected)
+    • hr_employees.csv (if selected)
+    • outcomes.csv (if selected)
+    • README.txt — step-by-step Power BI setup guide with:
+        - Relationship definitions (emp_id joins)
+        - DAX measure templates
+        - Recommended visual types
+        - Scheduled refresh instructions
+
+  Key join columns (Power BI Model view):
+    hr_employees[emp_id]  ──(1:*)──  annotated[rec_id]
+    hr_employees[emp_id]  ──(1:*)──  outcomes[emp_id]
+
+  Power BI notes:
+    • After importing CSVs: Transform Data → "Use First Row as Headers"
+    • Cast award_date and hire_date to Date type in Power Query
+    • All 3 CSVs load into one report (not separate reports)
+
+  Backend: /api/export/* | Frontend: PowerBIExport.tsx
+
+KEY FILES (Phase 6)
+-------------------
+  backend/app/routers/roi.py
+  backend/app/routers/pulse.py
+  backend/app/routers/export.py
+  frontend/src/pages/RoiCalculator.tsx
+  frontend/src/pages/PulseBot.tsx
+  frontend/src/pages/HrisConnector.tsx
+  frontend/src/pages/PowerBIExport.tsx
+  frontend/src/api/roi.ts
+  frontend/src/api/pulse.ts
+  frontend/src/api/export.ts
+
+================================================================================
+  RUNNING THE PROJECT
+================================================================================
+
+SETUP
+-----
+  # Install Python dependencies
+  cd "Masters Project"
+  source mastersvenv/bin/activate
+  pip install -r backend/requirements.txt
+
+  # Configure OpenAI key
+  echo "OPENAI_API_KEY=sk-proj-..." > backend/.env
+
+  # (Optional) Generate synthetic test data
+  python tests/generate_synthetic_data.py
+  python tests/generate_hr_dataset.py
+
+BACKEND (port 9000)
+--------------------
+  cd backend
+  source ../mastersvenv/bin/activate
+  bash run.sh
+  # or: uvicorn app.main:app --reload --port 9000
+
+FRONTEND (port 3000)
+---------------------
+  cd frontend
+  npm install
+  npm run dev
+
+RECOMMENDED TEST WORKFLOW
+--------------------------
+  1. Open http://localhost:3000
+  2. Pipeline Hub → Upload tests/data/awards_small.csv (500 records)
+  3. Taxonomy tab → select the file → Run (uses ~5 batches, costs <$0.01)
+  4. Annotation tab → select same file + taxonomy → Run
+  5. Dashboard → select the output annotated_run_*.csv
+  6. Predictions → select the same annotated file → explore all 4 tabs
+  7. Manager Effectiveness → load annotated file → Leaderboard + Coaching Timeline
+  8. ROI Calculator → load annotated + outcomes files → view financial impact
+  9. Pulse Bot → load annotated file → view Slack digest preview
+  10. Export → select all 3 CSVs → Download Power BI Package
+
+PORTS IN USE
+------------
+  9000 — FastAPI backend (Uvicorn)
+  3000 — React frontend (Vite)
+  Ports 8000, 8001, 8080 are intentionally avoided (already in use on this machine)
+
+================================================================================
+  SYNTHETIC TEST DATA
+================================================================================
+
+Generated by: tests/generate_synthetic_data.py
+HR demographics: tests/generate_hr_dataset.py
+Realistic messages: tests/generate_realistic_messages.py (one-time GPT generation)
+
+Files:
+  tests/data/awards_small.csv          —   500 records (raw, unannotated)
+  tests/data/awards_medium.csv         —  5,000 records (raw, unannotated)
+  tests/data/awards_large.csv          — 20,000 records (raw, unannotated)
+  tests/data/annotated_small.csv       —   500 records (pre-annotated, dashboard-ready)
+  tests/data/annotated_medium.csv      —  5,000 records (pre-annotated, dashboard-ready)
+  tests/data/outcomes.csv              —   500 employees with derived outcome labels
+  tests/data/hr_employees.csv          —   500 employees with demographics
+  tests/data/sample_taxonomy.json      — 8 categories, 32 subcategories
+  tests/data/realistic_messages.json   — 217 GPT-4o-mini generated messages
+
+Data characteristics:
+  • 500 unique employees across 8 business units
+  • Award dates spanning January 2022 – June 2025
+  • BU-specific category weights (e.g. Engineering → Innovation, Sales → Customer Impact)
+  • Recognition messages: 70% GPT-4o-mini generated (temperature 1.1) / 30% named templates
+  • ~40% of messages get a named opener injected (e.g. "I want to call out {name} — ")
+  • outcomes.csv includes emp_id as primary join key (links to hr_employees and annotated)
+  • hr_employees.csv: gender (47% M / 47% F / 6% NB), ethnicity (representative proportions),
+    salary bands L2-L7 by title seniority, tenure right-skewed (exponential distribution)
+
+Key join columns across the 3 CSV files:
+  hr_employees[emp_id]  ↔  annotated[rec_id]        (employee is the recipient)
+  hr_employees[emp_id]  ↔  outcomes[emp_id]          (employee outcome record)
+  hr_employees[name]    ↔  annotated[rec_name]       (name-based fallback join)
+
+================================================================================
+  FILE STRUCTURE
+================================================================================
+
+Masters Project/
+├── backend/
+│   ├── app/
+│   │   ├── main.py              FastAPI app, CORS, all router registrations
+│   │   ├── config.py            Settings (OpenAI key, model, dirs)
+│   │   ├── database.py          SQLite async engine, PipelineRun model
+│   │   └── routers/
+│   │       ├── pipeline.py      /api/pipeline/*
+│   │       ├── analytics.py     /api/analytics/*
+│   │       ├── predictions.py   /api/predictions/*
+│   │       ├── network.py       /api/network/*
+│   │       ├── fairness.py      /api/fairness/*
+│   │       ├── managers.py      /api/managers/* (leaderboard + coaching timeline)
+│   │       ├── drift.py         /api/drift/*
+│   │       ├── outcomes.py      /api/outcomes/*
+│   │       ├── roi.py           /api/roi/*
+│   │       ├── pulse.py         /api/pulse/*
+│   │       └── export.py        /api/export/*
+│   ├── pipeline/
+│   │   ├── core.py              LLM calls, taxonomy logic, annotation logic
+│   │   └── runners.py           Background thread runners, cancel flags
+│   ├── uploads/                 Uploaded CSV files
+│   ├── output/                  Annotated CSV outputs
+│   ├── taxonomy_results/        Taxonomy JSON outputs per run
+│   ├── .env                     OpenAI API key (gitignored)
+│   ├── requirements.txt
+│   └── run.sh
+├── frontend/
+│   ├── src/
+│   │   ├── App.tsx              Routes: all 14 pages
+│   │   ├── components/
+│   │   │   └── Layout.tsx       Sidebar navigation (14 nav items)
+│   │   ├── pages/
+│   │   │   ├── PipelineHub.tsx        Phase 1
+│   │   │   ├── Dashboard.tsx          Phase 2
+│   │   │   ├── Predictions.tsx        Phase 3
+│   │   │   ├── Copilot.tsx            Phase 4 - Manager Copilot
+│   │   │   ├── NetworkGraph.tsx       Phase 4 - Recognition Network
+│   │   │   ├── FairnessAudit.tsx      Phase 4 - Fairness Audit
+│   │   │   ├── DriftDetector.tsx      Phase 4 - Taxonomy Drift
+│   │   │   ├── OutcomeCorrelation.tsx Phase 4 - Outcome Correlation
+│   │   │   ├── ManagerLeaderboard.tsx Phase 5 - Leaderboard + Coaching Timeline
+│   │   │   ├── RoiCalculator.tsx      Phase 6 - ROI Calculator
+│   │   │   ├── PulseBot.tsx           Phase 6 - Pulse Bot
+│   │   │   ├── HrisConnector.tsx      Phase 6 - HRIS Connector Hub
+│   │   │   └── PowerBIExport.tsx      Phase 6 - Power BI Export
+│   │   └── api/
+│   │       ├── pipeline.ts      Typed API wrappers
+│   │       ├── analytics.ts
+│   │       ├── predictions.ts
+│   │       ├── network.ts
+│   │       ├── fairness.ts
+│   │       ├── managers.ts      (includes CoachingTimeline types)
+│   │       ├── drift.ts
+│   │       ├── outcomes.ts
+│   │       ├── roi.ts
+│   │       ├── pulse.ts
+│   │       └── export.ts
+│   ├── package.json
+│   └── vite.config.ts           Proxy /api → localhost:9000
+├── tests/
+│   ├── generate_synthetic_data.py    Main data generator
+│   ├── generate_hr_dataset.py        HR demographics generator
+│   ├── generate_realistic_messages.py One-time GPT message generator
+│   └── data/                         All generated test files
+├── data/                        Original pipeline data directory
+├── output/                      Original pipeline output directory
+├── create_taxonomy.py           Original standalone script (Stage 2)
+├── run_topic_annotation.py      Original standalone script (Stage 3)
+├── simple_visual.R              Original R visualisation script (Stage 4)
+├── environment.yml              Conda environment spec
+├── PROJECT_DOCUMENTATION.txt   This file
+└── CLAUDE.md                    Copilot instructions for this project
+
+================================================================================
